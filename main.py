@@ -2,162 +2,122 @@ import os
 import gc
 gc.disable()
 # Skyscrapers: bitset GAC + cell-MRV. bucket(n,a,b): per position/value
-# mask of line permutations with end clues a,b (0=wildcard). Built by
-# smallest-element insertion (1 affects a clue only at an edge), so it
-# concatenates blocks from (n-1,a-1,b), (n-1,a,b), (n-1,a,b-1) with
-# shifted masks; reversal swaps clues; impossible pairs rejected early;
-# clue-1/clue-n built directly. Search: per-line feasible masks +
-# per-cell domains, eager crossing filtering, smallest-active queue
-# (n<8) / lowest-index queue (n=8), sole-changed-position skip.
+# mask of line permutations with end clues a,b (0=wildcard), built by
+# smallest-element insertion; reversal swaps clues; impossible pairs
+# rejected early; clue-1/clue-n built directly. Search: per-line
+# feasible masks + per-cell domains, eager crossing filtering,
+# deduplicated FIFO queue, sole-changed-position skip. Source is
+# token-lean on purpose: the scorer compiles it fresh for every file.
 BUCKETS = {}
 GEOMETRY = {}
-INF = 1 << 30
 VALBITS = [()]
 for _v in range(8):
     _t = ((1 << _v, _v),)
     VALBITS += [x + _t for x in VALBITS]
 POPCOUNT = [len(x) for x in VALBITS]
 
-def bucket(n, a, b):
+def emit(masks, support, VALBITS=VALBITS):
+    # Shifted-parent emission list, built lazily on first use:
+    # (position, value+1, mask) for every supported value.
+    return [(p, v + 1, masks[p][v]) for p in range(len(masks))
+            for _, v in VALBITS[support[p]]]
+
+def bucket(n, a, b, BUCKETS=BUCKETS, emit=emit):
     key = (n << 8) | (a << 4) | b
-    got = BUCKETS.get(key)
-    if got is not None:
-        return got
+    try:
+        return BUCKETS[key]
+    except KeyError:
+        pass
+    got = None
     if a > b:
         count, full, masks, support, _ = bucket(n, b, a)
-        masks, support = masks[::-1], support[::-1]
-        got = (count, full, masks, support,
-               [(p, v, masks[p][v]) for p in range(n)
-                for _, v in VALBITS[support[p]]] if n < 8 else [])
-        BUCKETS[key] = got
-        return got
-    if a > n or b > n or (a and b and a + b > n + 1) \
-            or (n > 1 and a == b == 1):
-        got = (0, 0, [[0] * n for _ in range(n)], [0] * n, [])
-        BUCKETS[key] = got
-        return got
-    if n == 1:
-        got = (1, 1, [[1]], [1], [(0, 0, 1)]) if a <= 1 and b <= 1 \
-            else (0, 0, [[0]], [0], [])
-        BUCKETS[key] = got
-        return got
-    if b == n:  # forced decreasing line
-        masks = [[0] * n for _ in range(n)]
-        for p in range(n):
-            masks[p][n - 1 - p] = 1
+        got = [count, full, masks[::-1], support[::-1], None]
+    elif b > n or a + b > n + 1 or (n > 1 and a == b == 1):
+        got = [0, 0, [[0] * n for _ in range(n)], [0] * n, None]
+    elif b == n or n == 1:  # forced decreasing line
+        masks = [[1 if v == n - 1 - p else 0 for v in range(n)]
+                 for p in range(n)]
         support = [1 << (n - 1 - p) for p in range(n)]
-        got = (1, 1, masks, support,
-               [(p, n - 1 - p, 1) for p in range(n)] if n < 8 else [])
-        BUCKETS[key] = got
-        return got
-    if a == 1:  # first is n, rest unshifted
-        count, full, pm, ps, _ = bucket(n - 1, 0, b - 1 if b > 1 else 0)
-        masks = [[0] * (n - 1) + [full]] + [r + [0] for r in pm]
-        support = [1 << (n - 1)] + ps
-        got = (count, full, masks, support,
-               [(p, v, masks[p][v]) for p in range(n)
-                for _, v in VALBITS[support[p]]] if n < 8 else [])
-        BUCKETS[key] = got
-        return got
-    if b == 1:  # a == 0, last is n, rest free
-        count, full, pm, ps, _ = bucket(n - 1, 0, 0)
-        masks = [r + [0] for r in pm] + [[0] * (n - 1) + [full]]
-        support = ps + [1 << (n - 1)]
-        got = (count, full, masks, support,
-               [(p, v, masks[p][v]) for p in range(n)
-                for _, v in VALBITS[support[p]]] if n < 8 else [])
+        got = [1, 1, masks, support, None]
+    elif a == 1 or b == 1:  # n at one end, rest unshifted
+        count, full, pm, ps, _ = bucket(n - 1, 0, b - 1)
+        row = [0] * (n - 1) + [full]
+        rest = [r + [0] for r in pm]
+        masks = [row] + rest if a else rest + [row]
+        support = [1 << (n - 1)] + ps if a else ps + [1 << (n - 1)]
+        got = [count, full, masks, support, None]
+    if got is not None:
         BUCKETS[key] = got
         return got
     left = bucket(n - 1, a - 1 if a else 0, b)
     mid = bucket(n - 1, a, b)
     right = bucket(n - 1, a, b - 1 if b else 0)
-    masks = [[left[1]] + [0] * (n - 1)] + [[0] + r[:] for r in left[2]]
+    masks = [[left[1]] + [0] * (n - 1)] + [[0] + r for r in left[2]]
     offset = left[0]
     dest = [masks[0]] + masks[2:]
     for j in range(1, n):
         parent = right if j == n - 1 else mid
         if parent[0]:
             masks[j][0] = parent[1] << offset
-            for p, v, m in parent[4]:
-                dest[p][v + 1] |= m << offset
+            em = parent[4]
+            if em is None:
+                em = parent[4] = emit(parent[2], parent[3])
+            for p, v, m in em:
+                dest[p][v] |= m << offset
             offset += parent[0]
         if j < n - 1:
             dest[j] = masks[j]
-    support = []
-    for q in range(n):
-        s = 1 if (left if q == 0 else right if q == n - 1 else mid)[0] else 0
-        if q >= 1:
-            s |= left[3][q - 1] << 1
-        if mid[0]:
-            if q <= n - 3:
-                s |= mid[3][q] << 1
-            if q >= 2:
-                s |= mid[3][q - 1] << 1
-        if q <= n - 2:
-            s |= right[3][q] << 1
-        support.append(s)
-    got = (offset, (1 << offset) - 1, masks, support,
-           [(p, v, masks[p][v]) for p in range(n)
-            for _, v in VALBITS[support[p]]] if n < 8 else [])
+    support = [sum(1 << v for v, m in enumerate(row) if m)
+               for row in masks]
+    got = [offset, (1 << offset) - 1, masks, support, None]
     BUCKETS[key] = got
     return got
 
-def geometry(n):
-    geo = GEOMETRY.get(n)
-    if geo is not None:
-        return geo
-    desc = [tuple((j, i * n + j, n + j, i) for j in range(n))
-            for i in range(n)]
-    desc += [tuple((i, i * n + j, i, j) for i in range(n))
-             for j in range(n)]
-    GEOMETRY[n] = desc
-    return desc
-
-def solve(n, top, right, bottom, left):
-    # Each side has exactly one clue 1 (where n sits on that edge):
-    # fill a lone wildcard on a side with no 1, and corner 1s across.
-    for side in (top, right, bottom, left):
-        if 1 not in side and side.count(0) == 1:
-            side[side.index(0)] = 1
-    if top[0] == 1:
-        left[0] = 1
-    if left[0] == 1:
-        top[0] = 1
-    if top[-1] == 1:
-        right[0] = 1
-    if right[0] == 1:
-        top[-1] = 1
-    if bottom[0] == 1:
-        left[-1] = 1
-    if left[-1] == 1:
-        bottom[0] = 1
-    if bottom[-1] == 1:
-        right[-1] = 1
-    if right[-1] == 1:
-        bottom[-1] = 1
-    desc = geometry(n)
-    buckets = [bucket(n, left[i], right[i]) for i in range(n)]
-    buckets += [bucket(n, top[j], bottom[j]) for j in range(n)]
+def solve(n, c, bucket=bucket, GEOMETRY=GEOMETRY, VALBITS=VALBITS,
+          POPCOUNT=POPCOUNT):
+    # Each side has exactly one clue 1 (n on that edge) and at least
+    # one clue 2 (n-1 on that edge): fill a lone wildcard on a side
+    # missing the value, and corner 1s across.
+    for v in (1, 2):
+        for s in range(0, 4 * n, n):
+            side = c[s:s + n]
+            if v not in side and side.count(0) == 1:
+                c[s + side.index(0)] = v
+        if v == 1:
+            for i, j in ((0, 3 * n), (n - 1, n), (2 * n, 4 * n - 1),
+                         (3 * n - 1, 2 * n - 1)):
+                if 1 in (c[i], c[j]):
+                    c[i] = c[j] = 1
+    try:
+        desc = GEOMETRY[n]
+    except KeyError:
+        desc = [[(j, i * n + j, n + j) for j in range(n)]
+                for i in range(n)]
+        desc += [[(p, p * n + j, p) for p in range(n)]
+                 for j in range(n)]
+        GEOMETRY[n] = desc
+    buckets = [bucket(n, c[i - n], c[n + i]) for i in range(2 * n)]
     active = [bk[1] for bk in buckets]
     line_masks = [bk[2] for bk in buckets]
     domains = [buckets[i][3][j] & buckets[n + j][3][i]
                for i in range(n) for j in range(n)]
-    small = n < 8
-    priority = [INF] * (2 * n)
-    dirty = [-2] * (2 * n)
+    queue, dirty = [], [-2] * (2 * n)
     for line in range(2 * n):
         bk = buckets[line]
-        masks, support = bk[2], bk[3]
-        act = active[line]
-        for p, cell, _, _ in desc[line]:
+        masks, support, act = bk[2], bk[3], active[line]
+        restricted = -2
+        for p, cell, _ in desc[line]:
             dom, sup = domains[cell], support[p]
             if dom == sup:
                 continue
+            restricted = p if restricted == -2 else -1
             if dom & (dom - 1) == 0:
                 act &= masks[p][dom.bit_length() - 1]
                 continue
             lost = sup ^ dom
-            if POPCOUNT[lost] < POPCOUNT[dom]:
+            if lost & (lost - 1) == 0:
+                act ^= act & masks[p][lost.bit_length() - 1]
+            elif POPCOUNT[lost] < POPCOUNT[dom]:
                 remove = 0
                 for _, v in VALBITS[lost]:
                     remove |= masks[p][v]
@@ -168,31 +128,28 @@ def solve(n, top, right, bottom, left):
                     keep |= masks[p][v]
                 act &= keep
         active[line] = act
-        if act != bk[1]:
-            priority[line] = act.bit_count() if small else line
-            dirty[line] = -1
-    return search(n, desc, line_masks, domains, active, priority, dirty)
+        if restricted != -2:
+            queue.append(line)
+            dirty[line] = restricted
+    return search(n, desc, line_masks, domains, active, queue, dirty)
 
-def search(n, desc, line_masks, domains, active, priority, dirty):
-    small = n < 8
-    while True:
-        size = min(priority)
-        if size == INF:
-            break
-        line = priority.index(size) if small else size
-        priority[line] = INF
+def search(n, desc, line_masks, domains, active, queue, dirty,
+           VALBITS=VALBITS, POPCOUNT=POPCOUNT):
+    for line in queue:
         act = active[line]
         if not act:
             return None
         skip, masks = dirty[line], line_masks[line]
-        for p, cell, cline, cp in desc[line]:
+        cp = line if line < n else line - n
+        for p, cell, cline in desc[line]:
             if p == skip:
                 continue
             dom = domains[cell]
-            if dom & (dom - 1) == 0:
+            cnt = POPCOUNT[dom]
+            if cnt == 1:
                 continue
             row = masks[p]
-            if POPCOUNT[dom] == 2:
+            if cnt == 2:
                 (bit0, v0), (bit1, v1) = VALBITS[dom]
                 hit = act & row[v0]
                 if not hit:
@@ -208,8 +165,6 @@ def search(n, desc, line_masks, domains, active, priority, dirty):
                         narrowed ^= bit
                 if narrowed == dom:
                     continue
-                if not narrowed:
-                    return None
             domains[cell] = narrowed
             cmasks, old = line_masks[cline][cp], active[cline]
             if narrowed & (narrowed - 1) == 0:
@@ -232,22 +187,20 @@ def search(n, desc, line_masks, domains, active, priority, dirty):
                 return None
             if new != old:
                 active[cline] = new
-                priority[cline] = new.bit_count() if small else cline
                 d = dirty[cline]
-                dirty[cline] = cp if d == -2 or d == cp else -1
+                if d == -2:
+                    queue.append(cline)
+                    dirty[cline] = cp
+                elif d != cp:
+                    dirty[cline] = -1
         dirty[line] = -2
     bcell, bdom, bcnt = -1, 0, 99
     if n == 8:
-        rs, cs = [0] * 8, [0] * 8
-        for cell, dom in enumerate(domains):
-            c = POPCOUNT[dom]
-            rs[cell >> 3] += c
-            cs[cell & 7] += c
-        bscore = -1
+        lc, bscore = [act.bit_count() for act in active], -999999
         for cell, dom in enumerate(domains):
             c = POPCOUNT[dom]
             if 1 < c <= bcnt:
-                score = rs[cell >> 3] + cs[cell & 7]
+                score = -(lc[cell >> 3] + lc[8 + (cell & 7)])
                 if c < bcnt or score > bscore:
                     bcell, bdom, bcnt, bscore = cell, dom, c, score
     else:
@@ -266,15 +219,9 @@ def search(n, desc, line_masks, domains, active, priority, dirty):
         nd[bcell] = bit
         na[i] &= row_masks[v]
         na[n + j] &= col_masks[v]
-        if not na[i] or not na[n + j]:
-            continue
-        np_ = [INF] * (2 * n)
         nd_ = [-2] * (2 * n)
-        np_[i] = na[i].bit_count() if small else i
-        nd_[i] = j
-        np_[n + j] = na[n + j].bit_count() if small else n + j
-        nd_[n + j] = i
-        result = search(n, desc, line_masks, nd, na, np_, nd_)
+        nd_[i], nd_[n + j] = j, i
+        result = search(n, desc, line_masks, nd, na, [i, n + j], nd_)
         if result is not None:
             return result
     return None
@@ -286,7 +233,7 @@ def run(data):
         pos += 1
         c = [x - 48 for x in digits[pos:pos + 4 * n]]
         pos += 4 * n
-        domains = solve(n, c[:n], c[n:2 * n], c[2 * n:3 * n], c[3 * n:])
+        domains = solve(n, c)
         for i in range(n):
             for j in range(n):
                 out.append(48 + domains[i * n + j].bit_length())
